@@ -1,6 +1,7 @@
 import pokebase as pb
 import pygame
 import requests
+import requests_cache
 import sys
 from io import BytesIO
 import random
@@ -9,6 +10,8 @@ import time
 from PIL import Image
 import threading
 from pygame_text_input import InputBox
+
+requests_cache.install_cache('pokemon_image_cache')
 
 class CustomThread(threading.Thread):
     # by Biren Mer from https://medium.com/@birenmer/threading-the-needle-returning-values-from-python-threads-with-ease-ace21193c148
@@ -290,6 +293,9 @@ def main():
                         match state.guess.upper():
                             case "FASTMODE":
                                 next_pkmn_thread.join()
+                                # TODO: Use treading for network stuff by default
+                                # add timer for color in flow mode
+                                # This should allow fast and no fast to go in check commands too
                                 state.fast_mode = True
                                 next_pkmn_thread = CustomThread(target = get_next_pokemon, args = (state, pokemon_data))
                                 next_pkmn_thread.start()
@@ -298,7 +304,7 @@ def main():
                                 next_pkmn_thread.join()
                                 state.fast_mode = False
                                 print("Fast Mode Disabled.")
-                    state.guess.reset
+                    state.guess.reset()
                 state.guess.track_key_presses(event)
 
                 state.pokemon_guessed = pokemon.guess(str(state.guess), state.specific_mode)
