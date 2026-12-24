@@ -1,7 +1,10 @@
 import pokebase as pb
 import pygame
 import requests
-import requests_cache
+from requests_cache import CacheMixin
+from requests_ratelimiter import LimiterMixin
+from urllib3.util.retry import Retry
+from requests.adapters import HTTPAdapter
 import sys
 from io import BytesIO
 import random
@@ -11,7 +14,27 @@ from PIL import Image
 import threading
 from pygame_text_input import InputBox
 
-requests_cache.install_cache('pokemon_image_cache')
+# Create a custom session class that combines both caching and throttling
+class CachedLimiterSession(CacheMixin, LimiterMixin, requests.Session):
+    pass
+
+# Cache forever (no expire_after) + limit live network calls to 2 per second
+session = CachedLimiterSession(
+    cache_name='pokemon_image_cache',
+    per_second=2,
+    allowable_codes=(200,)
+)
+session.headers.update({
+    'User-Agent': 'PokemonImageFetcher/1.0 (Personal Project)'
+})
+retries = Retry(
+    total=3,
+    backoff_factor=1,  # Waits 1s, 2s, 4s between retries
+    status_forcelist=[429, 500, 502, 503, 504]
+)
+
+session.mount('https://', HTTPAdapter(max_retries=retries))
+session.mount('http://', HTTPAdapter(max_retries=retries))
 
 class CustomThread(threading.Thread):
     # by Biren Mer from https://medium.com/@birenmer/threading-the-needle-returning-values-from-python-threads-with-ease-ace21193c148
@@ -36,6 +59,7 @@ def silhouette(surface):
     return result
 
 class GameState:
+    game_delay = 1 # in seconds
     def __init__(self, full_list):
         pygame.init()
         self.pokemon_chosen: bool = False
@@ -79,7 +103,7 @@ class Pokemon:
 
         # get the image
         self.sprite_address = self.data["image_link"]
-        self.response = requests.get(self.sprite_address)
+        self.response = session.get(self.sprite_address)
         self.pil_image = Image.open(BytesIO(self.response.content)).convert("RGBA")
         self.img = pygame.image.frombytes(self.pil_image.tobytes(), self.pil_image.size, self.pil_image.mode)
         if self.img.get_size() != (475, 475):
@@ -190,6 +214,12 @@ def check_commands(state: GameState, pokemon_data: dict, full_pokemon_list: list
         case "REVERSE":
             print("Reversing Pokemon List.")
             state.reset(state.pokemon_list[::-1], False)
+        case "FAST":
+            state.fast_mode = True
+            print("Fast Mode Enabled.")
+        case "NOFAST":
+            state.fast_mode = False
+            print("Fast Mode Disabled.")
 
     if state.guess[:9].upper() == "CONTAINS:":
         print(f"switching to ids containg {state.guess[9:].lower()}")
@@ -272,10 +302,11 @@ def main():
     bg_color = pygame.Color(42, 117, 187)
 
     load_start_time = 0
-    backspace_held_for = 0
 
     next_pkmn_thread = CustomThread()
     next_pkmn_thread.start()
+
+    wait_time_start = 0
 
     # Game Loop
     while True:
@@ -283,35 +314,22 @@ def main():
             if event.type == pygame.QUIT:
                 pygame.quit()
                 sys.exit()
-            if event.type == pygame.KEYDOWN:
+            if event.type == pygame.KEYDOWN and not state.pokemon_guessed:
                 # typing
                 if event.key == pygame.K_RETURN:
                     #commands
                     check_commands(state, pokemon_data, full_pokemon_list)
-                    if "FAST" in str(state.guess).upper():
-                        # multithreading so im putting it in here so it dont break
-                        match state.guess.upper():
-                            case "FASTMODE":
-                                next_pkmn_thread.join()
-                                # TODO: Use treading for network stuff by default
-                                # add timer for color in flow mode
-                                # This should allow fast and no fast to go in check commands too
-                                state.fast_mode = True
-                                next_pkmn_thread = CustomThread(target = get_next_pokemon, args = (state, pokemon_data))
-                                next_pkmn_thread.start()
-                                print("Fast Mode Enabled.")
-                            case "NOFAST":
-                                next_pkmn_thread.join()
-                                state.fast_mode = False
-                                print("Fast Mode Disabled.")
                     state.guess.reset()
                 state.guess.track_key_presses(event)
 
                 state.pokemon_guessed = pokemon.guess(str(state.guess), state.specific_mode)
+                if state.pokemon_guessed and wait_time_start == 0:
+                    wait_time_start = time.time()
 
         state.guess.track_backspaces()
 
-        if not state.pokemon_chosen:
+        if not state.pokemon_chosen and (state.fast_mode or (time.time() - wait_time_start >= state.game_delay)):
+            wait_time_start = 0
             # select the next pokemon
             if len(state.pokemon_list) <= 0:
                 state.reset(full_pokemon_list, True)
@@ -325,14 +343,11 @@ def main():
                 state.adjusted_game_start = 0
 
             # update variables
-            if not state.fast_mode:
-                pokemon = Pokemon(state.pokemon_list[state.index], pokemon_data)
-            else:
-                pokemon = next_pkmn_thread.join()   
-                next_pkmn_thread = CustomThread(target = get_next_pokemon, args = (state, pokemon_data))
-                next_pkmn_thread.start()       
-            if state.index == 0 and state.fast_mode:
-                # fixes resets when fast mode is on
+            pokemon = next_pkmn_thread.join()   
+            next_pkmn_thread = CustomThread(target = get_next_pokemon, args = (state, pokemon_data))
+            next_pkmn_thread.start()       
+            if state.index == 0:
+                # fixes resets i think
                 pokemon = Pokemon(state.pokemon_list[state.index], pokemon_data)
             state.pokemon_chosen = True
             state.pokemon_guessed = False
